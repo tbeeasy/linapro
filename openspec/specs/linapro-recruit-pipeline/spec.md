@@ -59,43 +59,44 @@ TBD - created by archiving change linapro-recruit-pipeline. Update Purpose after
 ### Requirement: 简历归属者人员字段（需求1.4·归属者回填）
 候选人轮询任务（`RunCandidatePoll`）SHALL 把候选人归属人（HR）写入飞书「简历归属者」人员列（列名取自 `field_mapping.resume_owner`，默认「简历归属者」）。
 
-**MODIFIED（假设失效修订）**：原设计假设归属人取自 `EhrApplications` 返回的 `basicInfo.owner`（内联工号），生产实测该字段恒为 `nil`，故归属人改从 Moka 另一张 **owner 报表**取得，并因报表非实时（5–20 分钟刷新）与轮询 skip-once 去重叠加，归属者写入改为**回填**语义。原「从 `basicInfo.owners.employee_id` 取工号」的机制作废。
+**取值（直取接口，2026-11-25 修订）**：归属人工号 SHALL 直接取本轮 `EhrApplications` 返回的 `basicInfo.owner.employeeId`，该字段为空时回退 `basicInfo.owner.number`（两者同值、均为 Moka 工号）。任务 MUST NOT 再拉取 owner 报表、MUST NOT 依赖 HR 邮箱映射——原三段链（`owner_report_id` 报表 → `owner_email_column` 邮箱列 → `owner_email_mapping` 邮箱转工号）连同上述三个 sys_config 键已废弃。
 
-**取值链（三段）**：任务每轮调用 `GetReportData(owner_report_id)`（sys_config `owner_report_id`，未配置则跳过归属者取值与回填、不影响其余字段），按报表「申请」列（applicationId，同需求3 固定标题）与 HR 邮箱列（列标题取自 sys_config `owner_email_column`，默认「简历接收邮箱」）建 `applicationId → HR 邮箱` 映射；HR 邮箱经 sys_config `owner_email_mapping`（JSON `{email:工号}`，约 10 个 HR、邮箱唯一）转为 Moka 工号，邮箱在查找前对报表值与配置 key 均做 `TrimSpace + ToLower` 归一化；工号经 `empcap.LarkOpenIDResolverByEmployeeNos(ctx, cfg.LarkAppID)`（按工号匹配 employee.moka_employee_no→lark_identity.open_id，按 lark_app_id 过滤、own+assoc 全返回、双租户同人多个 open_id 全写入）解析为 open_id 集合。该列为飞书人员字段（TypeUser），SHALL 经 `larkbitable.CreateOp.Persons`/`UpdateOp.Persons` 旁路以 `[{id}]` 对象数组写入（`Encoder.UserIDType=open_id`），SHALL NOT 进入普通文本字段；解析在插件边界完成后传入，共享库不做身份解析。
+工号经 `empcap.LarkOpenIDResolverByEmployeeNos(ctx, cfg.LarkAppID)`（按工号匹配 employee.moka_employee_no→lark_identity.open_id，按 lark_app_id 过滤、own+assoc 全返回、双租户同人多个 open_id 全写入）解析为 open_id 集合。该列为飞书人员字段（TypeUser），SHALL 经 `larkbitable.CreateOp.Persons`/`UpdateOp.Persons` 旁路以 `[{id}]` 对象数组写入（`Encoder.UserIDType=open_id`），SHALL NOT 进入普通文本字段；解析在插件边界完成后传入，共享库不做身份解析。
 
-**两条写入路径共用一次报表拉取**（`ownerMap: applicationId → 工号`）：
-- **插入路径**：轮询发现的新候选人写行时，`ownerMap` 命中即写「简历归属者」；未命中（报表尚未收录）则留空，不阻塞插入。
+**两条写入路径共用一次映射构建**（`ownerMap: applicationId → 工号`，由本轮 `EhrApplications` 结果按 `basicInfo.owner` 构建）：
+- **插入路径**：轮询发现的新候选人写行时，`ownerMap` 命中即写「简历归属者」；未命中（`owner` 为 `null` 或无工号）则留空，不阻塞插入。
 - **回填路径**：遍历任务已加载的候选人决策表**全表现有行**（`ListRecordsByID` 结果，与候选人当前 Moka 阶段无关），对「简历归属者」列**为空**且 `ownerMap` 能解析出工号的行，收集进一次 `BatchUpdate` 补齐。回填 SHALL **只补空、不覆写**：已写过归属者的行不再改动（HR 换人不处理），保证幂等与最小写入。
+- 映射覆盖范围 = 本轮轮询拉到的申请（初筛阶段、昨日 0 点至当前的申请时间窗口）。超出该窗口的历史行不会因回填而补上归属者，此为该口径的已知边界。
 
-回填放在候选人轮询任务内、复用其已加载的 `fieldTypes`/全表 records/lark client，SHALL NOT 新建独立定时任务，SHALL NOT 改动新候选人 skip-once 去重逻辑（回填是另加的增量 update 通道）。owner 报表的 7 天窗口由 Moka 报表定义侧配置（`GetReportData` 无时间过滤参数），代码只消费返回行。
+回填放在候选人轮询任务内、复用其已加载的 `fieldTypes`/全表 records/lark client，SHALL NOT 新建独立定时任务，SHALL NOT 改动新候选人 skip-once 去重逻辑（回填是另加的增量 update 通道）。
 
-**降级**（任一步失败均跳过「简历归属者」列，不阻断其余业务字段写入与 Redis pending 入队，与简历附件失败同款）：`owner_report_id` 未配置、报表拉取失败、applicationId 未命中报表、HR 邮箱未配 `owner_email_mapping`、工号解析不到 open_id（employee-core 未绑定、归属人未在员工表或飞书身份未回填）、`field_mapping.resume_owner` 未配置。
+**降级**（任一步失败均跳过「简历归属者」列，不阻断其余业务字段写入与 Redis pending 入队，与简历附件失败同款）：`basicInfo.owner` 为 `null`、无工号、工号解析不到 open_id（employee-core 未绑定、归属人未在员工表或飞书身份未回填）、`field_mapping.resume_owner` 未配置。
 
 **跨 change 依赖**：`empcap.LarkOpenIDResolverByEmployeeNos`（多工号版）与底层 `Service.MapLarkOpenIDsByEmployeeNo` 由 `linapro-employee-core` change 提供，须先落地。
 
-#### Scenario: 报表命中，归属者写入人员字段
-- **WHEN** owner 报表已收录某 applicationId，其 HR 邮箱在 `owner_email_mapping` 配有工号，且该工号经 empcap 解析到至少一个 open_id
+#### Scenario: 归属人有工号且可解析，写入人员字段
+- **WHEN** 某候选人的 `basicInfo.owner.employeeId` 非空，且该工号经 empcap 解析到至少一个 open_id
 - **THEN** 该行「简历归属者」列以 `[{open_id}]` 写入（插入时命中则插入即写，否则由回填补上），飞书渲染显示归属人中文名
 
-#### Scenario: 报表滞后，回填自愈
-- **WHEN** 新候选人首次写入时 owner 报表尚未收录其 applicationId（5–20 分钟滞后），「简历归属者」列留空
-- **THEN** 后续某轮报表收录该 applicationId 后，回填路径检测到该行归属者为空且可解析工号，`BatchUpdate` 补齐该列
+#### Scenario: employeeId 为空时回退 number
+- **WHEN** `basicInfo.owner.employeeId` 为空但 `basicInfo.owner.number` 非空
+- **THEN** 以 `number` 作为工号取值，行为与取到 `employeeId` 时一致
+
+#### Scenario: 首次写入时无归属人，后续回填自愈
+- **WHEN** 新候选人首次写入时 `basicInfo.owner` 为 `null`（或无工号），「简历归属者」列留空
+- **THEN** 后续某轮该申请再次出现在轮询结果中且 `owner` 有工号时，回填路径补齐该列
 
 #### Scenario: 只补空不覆写
-- **WHEN** 某行「简历归属者」已写入 open_id，后续轮次报表仍返回该 applicationId
-- **THEN** 回填跳过该行，不重复写入、不覆盖，即使报表值变化也不回改
+- **WHEN** 某行「简历归属者」已写入 open_id，后续轮次该申请仍返回归属人
+- **THEN** 回填跳过该行，不重复写入、不覆盖，即使归属人变化也不回改
 
-#### Scenario: HR 邮箱未配映射或工号解析不到 open_id
-- **WHEN** 报表 HR 邮箱不在 `owner_email_mapping`，或映射出的工号经 empcap 解析返回空
+#### Scenario: 工号解析不到 open_id
+- **WHEN** `basicInfo.owner` 有工号，但该工号经 empcap 解析返回空
 - **THEN** 跳过「简历归属者」列，其余业务字段照常写入，Redis 入队不受影响
 
-#### Scenario: owner 报表未配置时跳过归属者
-- **WHEN** `owner_report_id` 未配置
-- **THEN** 不调用 `GetReportData`，插入与回填均跳过「简历归属者」列，其余业务字段与入队照常
-
-#### Scenario: 报表拉取失败降级
-- **WHEN** `GetReportData(owner_report_id)` 返回 error，或报表缺少「申请」/HR 邮箱列
-- **THEN** 记录 warning 日志，本轮跳过归属者取值与回填，其余业务字段写入与 Redis 入队不受影响
+#### Scenario: 无归属人时跳过
+- **WHEN** 某候选人的 `basicInfo.owner` 为 `null` 或工号为空
+- **THEN** 插入与回填均跳过「简历归属者」列，其余业务字段与入队照常，且不发起任何 owner 报表调用
 
 ### Requirement: AI 判定定时任务（需求1.5·AI 判定推进）
 `linapro-recruit-pipeline` 插件 SHALL 注册定时任务，调用 `state.Store.ListPending` 取出 Redis pending 队列中的全部 `recordID`；对每一项调用 `GetPending` 读取 `applicationId` 与 `analyzing_at`。任务 SHALL 调用共享库 `BatchGetByIDs(recordIDs)` 按 pending recordID 精准批量读取 Bitable 行（而非全表扫描），得到命中行映射与 `absent_record_ids`，再按 recordID 读取 AI 判定字段（列名来自 `AIVerdictField`，sys_config `ai_verdict_field`，默认「AI评估结论」），处理规则如下：Hash 已失效（`ok=false`）则从队列移除；`now - analyzing_at < AIWaitMinutes（毫秒）` 则本轮跳过；recordID 落入 `absent_record_ids`（Bitable 中已无该行）则从队列移除并告警；判定字段为空则保留队列下轮再看；判定值非空且不在排除列表（`AIVerdictExcluded`，sys_config `ai_verdict_excluded`，默认「建议淘汰/无匹配类型/谨慎考虑」）则调 `MoveApplicationStage(applicationId, DeptScreeningStageID)` 将候选人推进到「用人部门筛选」阶段，成功后出队（失败则保留下轮重试）；判定值命中排除列表则直接出队（忽略，不推进）。系统不自动淘汰候选人。注意：`ScreeningStageID`（简历初筛）仅为需求2 拉取候选人的来源阶段，本任务不向其推进；AI 判定通过的唯一推进目标是 `DeptScreeningStageID`（用人部门筛选）。本任务 SHALL 从**候选人决策表**（`CandidateBitableTableID`，sys_config `candidate_bitable_table_id`）按 recordID 回表读取；由于该 recordID 由候选人轮询任务写入候选人决策表后存入 Redis，AI 判定任务与候选人轮询任务必须指向同一张候选人决策表，不可分表，否则 recordID 无法命中。
