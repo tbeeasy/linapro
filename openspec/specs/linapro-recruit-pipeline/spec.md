@@ -208,14 +208,14 @@ TBD - created by archiving change linapro-recruit-pipeline. Update Purpose after
 - **WHEN** 同一候选人同一面试轮次在两次定时任务中均命中，且期间业务值未变
 - **THEN** 第二轮该行经差异比对被冻结，不产生重复写入，最终结果一致、无重复行
 
-### Requirement: 报表评分回写定时任务（需求3）
-`linapro-recruit-pipeline` 插件 SHALL 注册定时任务，从 `config.RecruitReportIDs` 读取一个或多个报表 ID（来自 sys_config `plugin.linapro-recruit-pipeline.recruit_report_ids` 的 int64 JSON 数组，为空时记录 warn 日志并跳过本轮）；对每个 reportId 调用 `GetReportData(reportId)`。报表列映射来自独立于 `field_mapping`（需求1/2 专用）的 sys_config 键 `plugin.linapro-recruit-pipeline.report_field_mapping`（`config.ReportFieldMapping`，JSON 对象，key 为 **Moka 报表列标题**、value 为 **飞书目标列名**），默认 `{"申请":"applicationId","候选人":"姓名","最终总分":"人才画像评分","匹配度等级-初":"匹配度等级","匹配度等级-中":"匹配度等级","匹配度等级-高":"匹配度等级"}`。映射允许**多个 Moka 源列标题指向同一飞书目标列**（多源列→单目标列合并）：匹配度列因来自三个不同报表数据源、各表字段名无法统一（匹配度等级-初/中/高）而分别命名，但都回写飞书同一列「匹配度等级」。任务遍历 `headers`：按 Moka 报表列标题匹配 `report_field_mapping` 的 key 取得该列 `dataIndex`，映射到对应的飞书目标列名（value）；其中固定标题「申请」映射到的飞书列（默认 `applicationId`）作为唯一键列单独处理。遍历 `rows` 按 applicationId（Moka 报表「申请」列的值，对应飞书唯一键列）匹配 Bitable 已有记录：命中则按**字段级差异比对**回写实际变更的目标列，applicationId 不匹配时新建行（写入唯一键列 + 目标列）。Bitable 现有记录与字段类型仅加载一次，多个报表产生的新建按 applicationId 合并、更新按 recordID 合并后统一调用 `BatchCreate` + `BatchUpdate`；单个报表拉取失败或「申请」列缺失时记录 warn 日志并继续处理其余报表，不阻断整轮同步。本任务 SHALL 回写到**报表评分表**（`ReportBitableTableID`，sys_config `report_bitable_table_id`），该表与候选人决策表位于同一飞书多维表格文档（共用 `BitableAppToken`）但 table id 不同；`report_bitable_table_id` 未配置时不回退，直接记录 warn 日志跳过本轮，避免把报表评分误写进候选人决策表。
+### Requirement: 人才台账报表回写定时任务（需求3）
+`linapro-recruit-pipeline` 插件 SHALL 注册定时任务，从 `config.RecruitReportIDs` 读取一个或多个报表 ID（来自 sys_config `plugin.linapro-recruit-pipeline.recruit_report_ids` 的 int64 JSON 数组，为空时记录 warn 日志并跳过本轮）；对每个 reportId 调用 `GetReportData(reportId)`。报表列映射来自独立于 `field_mapping`（需求1/2 专用）的 sys_config 键 `plugin.linapro-recruit-pipeline.report_field_mapping`（`config.ReportFieldMapping`，JSON 对象，key 为 **Moka 报表列标题**、value 为 **飞书目标列名**），默认 `{"申请":"applicationId","候选人":"姓名","最终总分":"人才画像评分","匹配度等级-初":"匹配度等级","匹配度等级-中":"匹配度等级","匹配度等级-高":"匹配度等级"}`。映射允许**多个 Moka 源列标题指向同一飞书目标列**（多源列→单目标列合并）：匹配度列因来自三个不同报表数据源、各表字段名无法统一（匹配度等级-初/中/高）而分别命名，但都回写飞书同一列「匹配度等级」。任务遍历 `headers`：按 Moka 报表列标题匹配 `report_field_mapping` 的 key 取得该列 `dataIndex`，映射到对应的飞书目标列名（value）；其中固定标题「申请」映射到的飞书列（默认 `applicationId`）作为唯一键列单独处理。遍历 `rows` 按 applicationId（Moka 报表「申请」列的值，对应飞书唯一键列）匹配 Bitable 已有记录：命中则按**字段级差异比对**回写实际变更的目标列，applicationId 不匹配时新建行（写入唯一键列 + 目标列）。Bitable 现有记录与字段类型仅加载一次，多个报表产生的新建按 applicationId 合并、更新按 recordID 合并后统一调用 `BatchCreate` + `BatchUpdate`；单个报表拉取失败或「申请」列缺失时记录 warn 日志并继续处理其余报表，不阻断整轮同步。本任务 SHALL 回写到**人才台账报表**（`ReportBitableTableID`，sys_config `report_bitable_table_id`），该表与候选人决策表位于同一飞书多维表格文档（共用 `BitableAppToken`）但 table id 不同；`report_bitable_table_id` 未配置时不回退，直接记录 warn 日志跳过本轮，避免把报表评分误写进候选人决策表。
 
 **字段级差异比对**：命中现有行后，任务 SHALL 仅在存在实际变更的目标列时产出更新，且 `UpdateOp` 只携带差异列；无差异列时 SHALL 冻结该行（不写入）。比对 SHALL 按飞书列类型分派为强类型比对：`TypeNumber` 目标列（如「人才画像评分」）两侧解析为 `float64` 后比对，`TypeDateTime` 目标列两侧解析为 `int64` 毫秒后比对，其它/文本目标列两侧 `TrimSpace` 归一后按字符串比对。定时任务日志 SHALL 区分「新建 / 更新 / 冻结」三类计数，「更新」计数反映真实存在字段变更的行数。
 
-#### Scenario: 回写报表评分表
+#### Scenario: 回写人才台账报表
 - **WHEN** `report_bitable_table_id` 已配置且报表返回可匹配 applicationId 的行
-- **THEN** 评分列被写入 `report_bitable_table_id` 指向的报表评分表，而非候选人决策表
+- **THEN** 评分列被写入 `report_bitable_table_id` 指向的人才台账报表，而非候选人决策表
 
 #### Scenario: 命中行仅更新变更列
 - **WHEN** 报表 row 的 applicationId 命中 Bitable 现有记录，且仅人才画像评分一列相对现有值发生变化
@@ -229,7 +229,7 @@ TBD - created by archiving change linapro-recruit-pipeline. Update Purpose after
 - **WHEN** 「人才画像评分」为数字列，回读值解析出的 `float64` 与本轮报表值解析出的 `float64` 相等（如回读 `"90"` 与报表 `"90.0"`）
 - **THEN** 该列被判定为无变化，不因字符串形态不同而误判为变更
 
-#### Scenario: 报表评分表未配置时跳过
+#### Scenario: 人才台账报表未配置时跳过
 - **WHEN** `report_bitable_table_id` 未配置
 - **THEN** 记录 warn 日志后跳过本轮报表同步，不发起 Moka 或 Bitable 网络调用，不回退候选人决策表
 
