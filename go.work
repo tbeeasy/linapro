@@ -2,6 +2,7 @@ go 1.25.0
 
 use (
 	./apps/lina-core
+	./apps/lina-plugins/linapro-attend
 	./apps/lina-plugins/linapro-employee-core
 	./apps/lina-plugins/linapro-eval-360
 	./apps/lina-plugins/linapro-lark-push

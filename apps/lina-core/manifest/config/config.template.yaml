@@ -54,16 +54,20 @@ upload:
 # 本段不是任何插件的配置，宿主不读取；须写在 plugin 之前（别名只能引用已出现的锚点）。
 # 别名名写错会导致整个配置文件加载失败，启动即暴露。
 _anchors:
-  # 飞书身份应用（登录 / 通讯录同步；同时作为考勤机器人）。唯一登记处，
-  # 引用方：employee-core.lark_apps、lark-push.push_groups、moka-report-sync、recruit-pipeline。
-  lark_hegs_app_id: &lark_hegs_app_id "" # 霍尔果斯飞书
-  lark_hegs_secret: &lark_hegs_secret ""
+  # 考勤应用（考勤机器人；同时作为飞书身份应用，负责登录 / 通讯录同步）。唯一登记处，
+  # 引用方：attend.lark_apps、lark-push.push_groups、employee-core.lark_apps。数据同步不得引用，用 datasync_*。
+  attend_hegs_app_id: &attend_hegs_app_id "" # 霍尔果斯飞书
+  attend_hegs_secret: &attend_hegs_secret ""
   # 显示名只用于后台展示（员工详情的飞书身份列、绑定身份下拉），不参与寻址；
   # 不参与签名与鉴权，改名不影响任何调用。
-  lark_hegs_name: &lark_hegs_name ""
-  lark_xj_app_id: &lark_xj_app_id "" # 广州星嘉飞书
-  lark_xj_secret: &lark_xj_secret ""
-  lark_xj_name: &lark_xj_name ""
+  attend_hegs_name: &attend_hegs_name ""
+  attend_xj_app_id: &attend_xj_app_id "" # 广州星嘉飞书
+  attend_xj_secret: &attend_xj_secret ""
+  attend_xj_name: &attend_xj_name ""
+  # 两个考勤应用的「事件订阅 → Verification Token」，打卡事件回调按 header.token 比对。
+  # 引用方：attend.lark_apps。一期明文订阅，Encrypt Key 留空。
+  attend_hegs_verification_token: &attend_hegs_verification_token ""
+  attend_xj_verification_token: &attend_xj_verification_token ""
   # 「360测评助手」应用（每企业一个）：既是 lark-push 的测评推送应用，也是员工端网页应用 / 免登应用。
   # 引用方：lark-push.push_groups.linapro-eval-360、employee-core.lark_apps（免登应用）、
   # eval-360.card_templates。须在飞书后台开通网页应用与「获取用户 user ID」权限。
@@ -78,11 +82,15 @@ _anchors:
     secret_key: ""
     chat_id: "" # 告警群；应用须已被拉进该群且开了机器人能力
     interval: "30m" # 同一告警的防抖窗口，缺省 30m
+  # 数据同步应用（moka-report-sync / recruit-pipeline 读写飞书 Bitable），与考勤应用分开登记、不得混用。
+  # 填数据同步专用应用的凭据，不得填考勤应用。
+  datasync_app_id: &datasync_app_id "" # 数据同步应用
+  datasync_secret: &datasync_secret ""
   # 飞书 Bitable 读写所用应用（moka-report-sync / recruit-pipeline），用 <<: 合并进插件段。
-  lark_bitable: &lark_bitable
+  datasync_bitable: &datasync_bitable
     lark:
-      appId: *lark_hegs_app_id
-      appSecret: *lark_hegs_secret
+      appId: *datasync_app_id
+      appSecret: *datasync_secret
   # Moka 凭据（moka-report-sync / recruit-pipeline / employee-core），用 <<: 合并进插件段。
   # 注意 <<: 是浅合并：插件段若再写 moka:，会整块替换而不是只覆盖其中某个字段。
   moka: &moka
@@ -125,11 +133,11 @@ plugin:
     #   值（JSON 数组）：[{"reportId":123456,"appToken":"xxx","tableId":"tblXXX",
     #                      "uniqueField":"姓名","remark":"员工分布表","enable":true}]
     # 修改凭证需重启宿主；reportMappings 改动热生效、无需重启。
-    <<: [*moka, *lark_bitable]
+    <<: [*moka, *datasync_bitable]
     tenantId: 0 # 读取 sys_config 报表映射所用租户，须与建映射的租户一致
     intervalMinutes: 59 # 同步间隔（分钟），改此值需重启
   linapro-recruit-pipeline: # 招聘流水线业务层：复用飞书 appId/appSecret 调 Bitable
-    <<: [*moka, *lark_bitable]
+    <<: [*moka, *datasync_bitable]
     redis:
       address: "127.0.0.1:6379" # 必填；为空则插件跳过 AI 待判定入队（优雅降级）
       pass: "" # 可选，默认空（无 AUTH）
@@ -139,6 +147,36 @@ plugin:
     candidate_poll_interval_minutes: 59 # 候选人轮询默认间隔 5 分钟
     interview_sync_interval_minutes: 59 # 面试同步定时任务默认轮询间隔（分钟）
     report_sync_interval_minutes: 59 # 人才画像评分报表同步定时任务默认轮询间隔（分钟）
+  linapro-attend: # 正式考勤：飞书打卡采集 + 本地判定 / 统计 / 单据
+    # 两个应用各一套凭据与事件 Token，全部引用 _anchors，凭据只登记一次。
+    # 定租户靠 lark_identity(app_id, user_id) → emp_id，不从回调地址推断。
+    lark_apps:
+      - app_id: *attend_hegs_app_id
+        secret_key: *attend_hegs_secret
+        verification_token: *attend_hegs_verification_token
+        name: *attend_hegs_name
+      - app_id: *attend_xj_app_id
+        secret_key: *attend_xj_secret
+        verification_token: *attend_xj_verification_token
+        name: *attend_xj_name
+    # 请假 / 加班审批定义与控件 id（只用普通文本框控件）。空值视为未配置，单据提交直接报错。
+    approval:
+      code: ""
+      form_fields:
+        leave_type: ""
+        start_time: ""
+        end_time: ""
+        duration: ""
+        reason: ""
+        ot_start_time: ""
+        ot_end_time: ""
+        ot_duration: ""
+    # 打卡待归属队列。address 留空则降级为「只落库 + 夜间对账补算」。
+    redis:
+      address: "127.0.0.1:6379"
+      pass: ""
+      db: 0
+      pending_ttl: "72h" # 待归属标记的安全网 TTL，带单位的时长字符串
   linapro-lark-push: # 飞书消息推送：按调用方分组的推送应用凭据
     # 分组名 = 调用方插件 ID，各分组用各自的机器人。identity_app_id 一律引用 _anchors 里的身份应用。
     # 预警 / 通知类分组须用独立推送应用，不得走考勤机器人；考勤分组则直接用身份应用本身发。
@@ -147,30 +185,30 @@ plugin:
         - app_id: *eval360_hegs_app_id # 霍尔果斯测评推送应用（凭据登记在 _anchors）
           secret_key: *eval360_hegs_secret
           name: "360测评助手(霍尔果斯)"
-          identity_app_id: *lark_hegs_app_id
+          identity_app_id: *attend_hegs_app_id
         - app_id: *eval360_xj_app_id # 星嘉测评推送应用（凭据登记在 _anchors）
           secret_key: *eval360_xj_secret
           name: "360测评助手(星嘉)"
-          identity_app_id: *lark_xj_app_id
-      # linapro-attend-poc: # 考勤消息：用两个企业的身份应用本身（考勤机器人）发送，前提是应用已开启机器人能力
-      #   - app_id: *lark_hegs_app_id
-      #     secret_key: *lark_hegs_secret
-      #     name: "考勤(霍尔果斯)"
-      #     identity_app_id: *lark_hegs_app_id
-      #   - app_id: *lark_xj_app_id
-      #     secret_key: *lark_xj_secret
-      #     name: "考勤(星嘉)"
-      #     identity_app_id: *lark_xj_app_id
+          identity_app_id: *attend_xj_app_id
+      linapro-attend: # 考勤消息：用两个企业的身份应用本身（考勤机器人）发送，前提是应用已开启机器人能力
+        - app_id: *attend_hegs_app_id
+          secret_key: *attend_hegs_secret
+          name: "考勤(霍尔果斯)"
+          identity_app_id: *attend_hegs_app_id
+        - app_id: *attend_xj_app_id
+          secret_key: *attend_xj_secret
+          name: "考勤(星嘉)"
+          identity_app_id: *attend_xj_app_id
       inner_notify: # 内网消息通知
         - app_id: ""
           secret_key: ""
           name: "内网消息通知"
-          identity_app_id: *lark_xj_app_id
+          identity_app_id: *attend_xj_app_id
       outer_notify: # 外网消息通知
         - app_id: ""
           secret_key: ""
           name: "外网消息通知"
-          identity_app_id: *lark_hegs_app_id
+          identity_app_id: *attend_hegs_app_id
     # 对外 HTTP 接口（/open/v1）的 HMAC 签名凭据不在本文件配置：在后台「系统设置 → 飞书推送凭据」
     # 维护（app_key / secret / 绑定分组 / 启停），每次请求查库，修改即时生效。
     alert: *ops_alert # 部署与数据缺陷告警（可选）。留空则只写日志、不推群
@@ -193,22 +231,22 @@ plugin:
       #   - 身份应用（无 identity_app_id）：通讯录同步、写身份映射、后台绑定下拉，登录按 open_id 查员工；
       #   - 免登应用（有 identity_app_id）：只用于员工端免登，同步与后台下拉看不到它；登录换票取
       #     user_id，按 identity_app_id 指向的身份应用查员工。identity_app_id 须指向本清单里的身份应用。
-      - app_id: *lark_hegs_app_id # 霍尔果斯飞书
-        secret_key: *lark_hegs_secret
-        name: *lark_hegs_name # 留空则界面上只显示 app_id
+      - app_id: *attend_hegs_app_id # 霍尔果斯飞书
+        secret_key: *attend_hegs_secret
+        name: *attend_hegs_name # 留空则界面上只显示 app_id
         assoc: true
-      - app_id: *lark_xj_app_id # 广州星嘉飞书
-        secret_key: *lark_xj_secret
-        name: *lark_xj_name
+      - app_id: *attend_xj_app_id # 广州星嘉飞书
+        secret_key: *attend_xj_secret
+        name: *attend_xj_name
         assoc: false
       - app_id: *eval360_hegs_app_id # 免登应用：360 测评卡片打开的网页应用
         secret_key: *eval360_hegs_secret
         name: "360测评助手(霍尔果斯)"
-        identity_app_id: *lark_hegs_app_id
+        identity_app_id: *attend_hegs_app_id
       - app_id: *eval360_xj_app_id # 免登应用：360 测评卡片打开的网页应用
         secret_key: *eval360_xj_secret
         name: "360测评助手(星嘉)"
-        identity_app_id: *lark_xj_app_id
+        identity_app_id: *attend_xj_app_id
     # Moka HCM 凭证：全量同步 job 拉全量员工用。缺任一必填项，同步会以
     # "incomplete Moka HCM credentials" 报错并跳过（不会拉到员工）。
     <<: [*moka]
